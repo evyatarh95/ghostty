@@ -28,6 +28,7 @@ const Terminal = terminal.Terminal;
 const Health = renderer.Health;
 
 const getConstraint = @import("../font/nerd_font_attributes.zig").getConstraint;
+const bidi = @import("../text/bidi.zig");
 
 const FileType = @import("../file_type.zig").FileType;
 
@@ -152,6 +153,13 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// cells for the draw call.
         cells_rebuilt: bool = false,
 
+        /// BiDi visual reordering map for the cursor's row.
+        /// Populated during rebuildRow when the row contains RTL content
+        /// and is the same row as the cursor. Used to map the cursor's
+        /// logical x position to its visual x position.
+        cursor_bidi_map: [1024]u16 = undefined,
+        cursor_bidi_map_len: usize = 0,
+        cursor_rtl_offset: usize = 0,
 
         /// The current GPU uniform values.
         uniforms: shaderpkg.Uniforms,
@@ -2461,6 +2469,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 };
             } else null;
 
+            // Reset the cursor BiDi map before rebuilding rows.
+            // It will be repopulated by rebuildRow if the cursor's row
+            // contains RTL content.
+            self.cursor_bidi_map_len = 0;
+            self.cursor_rtl_offset = 0;
+
             for (
                 0..,
                 row_raws[0..row_len],
@@ -2498,6 +2512,32 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     log.warn("error building row y={} err={}", .{ y, err });
                     self.cells.clear(y);
                 };
+            }
+
+            // If the cursor row wasn't rebuilt (not dirty), we still need
+            // to compute the bidi map for cursor positioning. This handles
+            // the case where the cursor moves to an RTL row that isn't dirty.
+            if (self.cursor_bidi_map_len == 0) {
+                if (state.cursor.viewport) |cursor_vp| {
+                    if (cursor_vp.y < row_len) {
+                        const cursor_cells = row_cells[cursor_vp.y];
+                        const cursor_slice = cursor_cells.slice();
+                        const cursor_cells_len = @min(cursor_slice.len, self.cells.size.columns);
+                        const cursor_cells_raw = cursor_slice.items(.raw);
+                        if (bidi.hasRtlContent(cursor_cells_raw, cursor_cells_len)) {
+                            if (cursor_cells_len <= self.cursor_bidi_map.len) {
+                                const base_dir = bidi.getBaseDirection(cursor_cells_raw, cursor_cells_len);
+                                bidi.computeLogicalToVisual(
+                                    cursor_cells_raw,
+                                    cursor_cells_len,
+                                    base_dir,
+                                    self.cursor_bidi_map[0..cursor_cells_len],
+                                );
+                                self.cursor_bidi_map_len = cursor_cells_len;
+                            }
+                        }
+                    }
+                }
             }
 
             // Setup our cursor rendering information.
@@ -2582,10 +2622,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         // If we are a spacer tail of a wide cell, our cursor needs
                         // to move back one cell. The saturate is to ensure we don't
                         // overflow but this shouldn't happen with well-formed input.
-                        switch (wide) {
+                        // BiDi: map the logical x to visual x so cursor_pos matches
+                        // the visual position used by addCursor.
+                        self.bidiMapX(switch (wide) {
                             .narrow, .spacer_head, .wide => cursor_vp.x,
                             .spacer_tail => cursor_vp.x -| 1,
-                        },
+                        }),
                         @intCast(cursor_vp.y),
                     };
 
@@ -2733,11 +2775,59 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             var shaper_cells: ?[]const font.shape.Cell = null;
             var shaper_cells_i: usize = 0;
 
+            // BiDi: check if this row contains RTL content and compute
+            // a visual reordering map if needed.
+            const has_rtl = bidi.hasRtlContent(cells_raw, cells_len);
+            var bidi_map_buf: [1024]u16 = undefined;
+            var rtl_offset: usize = 0;
+            const bidi_map: ?[]u16 = if (has_rtl) bidi_map: {
+                if (cells_len > bidi_map_buf.len) break :bidi_map null;
+                const base_dir = bidi.getBaseDirection(cells_raw, cells_len);
+                bidi.computeLogicalToVisual(
+                    cells_raw,
+                    cells_len,
+                    base_dir,
+                    bidi_map_buf[0..cells_len],
+                );
+
+                // Right-align RTL-base lines: shift text to the right edge.
+                if (base_dir == .rtl) {
+                    var text_end: usize = cells_len;
+                    while (text_end > 0 and cells_raw[text_end - 1].codepoint() == 0) {
+                        text_end -= 1;
+                    }
+                    if (text_end > 0 and text_end < cells_len) {
+                        rtl_offset = cells_len - text_end;
+                    }
+                }
+
+                break :bidi_map bidi_map_buf[0..cells_len];
+            } else null;
+
+            // Store the bidi map and offset for the cursor row so that
+            // addCursor can place the cursor at the correct visual position.
+            if (state.cursor.viewport) |cursor_vp| {
+                if (cursor_vp.y == y) {
+                    if (bidi_map) |m| {
+                        @memcpy(self.cursor_bidi_map[0..m.len], m);
+                        self.cursor_bidi_map_len = m.len;
+                        self.cursor_rtl_offset = rtl_offset;
+                    } else {
+                        self.cursor_bidi_map_len = 0;
+                        self.cursor_rtl_offset = 0;
+                    }
+                }
+            }
+
             for (
                 0..,
                 cells_raw[0..cells_len],
                 cells_style[0..cells_len],
             ) |x, *cell, *managed_style| {
+                // BiDi: visual x for drawing (may differ from logical x for RTL).
+                // rtl_offset shifts RTL-base lines to the right edge of the screen.
+                const visual_x: usize = if (bidi_map) |m| @as(usize, m[x]) + rtl_offset else x;
+
                 // If this cell falls within our preedit range then we
                 // skip this because preedits are setup separately.
                 if (preedit_range) |range| preedit: {
@@ -2968,7 +3058,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         break :bg_alpha 0;
                     };
 
-                    self.cells.bgCell(y, x).* = .{
+                    self.cells.bgCell(y, visual_x).* = .{
                         rgb.r, rgb.g, rgb.b, bg_alpha,
                     };
                 }
@@ -3005,7 +3095,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // This improves readability when a colored underline is used
                 // which intersects parts of the text (descenders).
                 if (underline != .none) self.addUnderline(
-                    @intCast(x),
+                    @intCast(visual_x),
                     @intCast(y),
                     underline,
                     style.underlineColor(&state.colors.palette) orelse fg,
@@ -3017,7 +3107,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     );
                 };
 
-                if (style.flags.overline) self.addOverline(@intCast(x), @intCast(y), fg, alpha) catch |err| {
+                if (style.flags.overline) self.addOverline(@intCast(visual_x), @intCast(y), fg, alpha) catch |err| {
                     log.warn(
                         "error adding overline to cell, will be invalid x={} y={}, err={}",
                         .{ x, y, err },
@@ -3082,6 +3172,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     }) {
                         self.addGlyph(
                             @intCast(x),
+                            @intCast(visual_x),
                             @intCast(y),
                             state.cols,
                             cells_raw,
@@ -3100,7 +3191,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
                 // Finally, draw a strikethrough if necessary.
                 if (style.flags.strikethrough) self.addStrikethrough(
-                    @intCast(x),
+                    @intCast(visual_x),
                     @intCast(y),
                     fg,
                     alpha,
@@ -3217,9 +3308,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         }
 
         // Add a glyph to the specified cell.
+        // `x` is the logical cell position (for data lookup).
+        // `visual_x` is the visual position on screen (for grid placement).
         fn addGlyph(
             self: *Self,
             x: terminal.size.CellCountInt,
+            visual_x: terminal.size.CellCountInt,
             y: terminal.size.CellCountInt,
             cols: usize,
             cell_raws: []const terminal.page.Cell,
@@ -3231,8 +3325,31 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             const cell = cell_raws[x];
             const cp = cell.codepoint();
 
-            // Render
-            const render = try self.font_grid.renderGlyph(
+            // BiDi bracket mirroring: when a bracket/paired character is
+            // reordered by BiDi (visual_x != x), render the mirrored glyph.
+            const needs_mirror = (visual_x != x) and (bidi.mirrorCodepoint(@intCast(cp)) != null);
+
+            const render = if (needs_mirror) mirror_render: {
+                const mirrored_cp_u21: u21 = bidi.mirrorCodepoint(@intCast(cp)).?;
+                const mirrored_cp: u32 = @intCast(mirrored_cp_u21);
+                break :mirror_render (try self.font_grid.renderCodepoint(
+                    self.alloc,
+                    mirrored_cp,
+                    .regular,
+                    null,
+                    .{
+                        .grid_metrics = self.grid_metrics,
+                        .thicken = self.config.font_thicken,
+                        .thicken_strength = self.config.font_thicken_strength,
+                        .cell_width = cell.gridWidth(),
+                        .constraint = getConstraint(mirrored_cp_u21) orelse
+                            if (cellpkg.isSymbol(mirrored_cp_u21)) .{
+                                .size = .fit,
+                            } else .none,
+                        .constraint_width = constraintWidth(cell_raws, x, cols),
+                    },
+                )) orelse return;
+            } else try self.font_grid.renderGlyph(
                 self.alloc,
                 shaper_run.font_index,
                 shaper_cell.glyph_index,
@@ -3241,18 +3358,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .thicken = self.config.font_thicken,
                     .thicken_strength = self.config.font_thicken_strength,
                     .cell_width = cell.gridWidth(),
-                    // If there's no Nerd Font constraint for this codepoint
-                    // then, if it's a symbol, we constrain it to fit inside
-                    // its cell(s), we don't modify the alignment at all.
                     .constraint = getConstraint(cp) orelse
                         if (cellpkg.isSymbol(cp)) .{
                             .size = .fit,
                         } else .none,
-                    .constraint_width = constraintWidth(
-                        cell_raws,
-                        x,
-                        cols,
-                    ),
+                    .constraint_width = constraintWidth(cell_raws, x, cols),
                 },
             );
 
@@ -3268,7 +3378,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .text => .grayscale,
                 },
                 .bools = .{ .no_min_contrast = noMinContrast(cp) },
-                .grid_pos = .{ @intCast(x), @intCast(y) },
+                .grid_pos = .{ @intCast(visual_x), @intCast(y) },
                 .color = .{ color.r, color.g, color.b, alpha },
                 .glyph_pos = .{ render.glyph.atlas_x, render.glyph.atlas_y },
                 .glyph_size = .{ render.glyph.width, render.glyph.height },
@@ -3277,6 +3387,17 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     @intCast(render.glyph.offset_y + shaper_cell.y_offset),
                 },
             });
+        }
+
+        /// Map a logical x position to a visual x position using the
+        /// stored BiDi map for the cursor row. Returns the position
+        /// unchanged if no BiDi map is available.
+        fn bidiMapX(self: *const Self, x: anytype) @TypeOf(x) {
+            if (self.cursor_bidi_map_len > 0 and x < self.cursor_bidi_map_len) {
+                const mapped: usize = @as(usize, self.cursor_bidi_map[@intCast(x)]) + self.cursor_rtl_offset;
+                return @intCast(mapped);
+            }
+            return x;
         }
 
         fn addCursor(
@@ -3289,7 +3410,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             // Add the cursor. We render the cursor over the wide character if
             // we're on the wide character tail.
-            const wide, const x = cell: {
+            const wide, const logical_x = cell: {
                 // The cursor goes over the screen cursor position.
                 if (!cursor_vp.wide_tail) break :cell .{
                     cursor_state.cell.wide == .wide,
@@ -3300,6 +3421,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // to the actual character.
                 break :cell .{ true, cursor_vp.x - 1 };
             };
+
+            // BiDi: map the logical cursor position to its visual position
+            // so the cursor appears where the character is actually drawn.
+            const x = self.bidiMapX(logical_x);
 
             const alpha: u8 = if (!self.focused) 255 else alpha: {
                 const alpha = 255 * self.config.cursor_opacity;

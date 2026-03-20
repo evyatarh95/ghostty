@@ -157,7 +157,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// Populated during rebuildRow when the row contains RTL content
         /// and is the same row as the cursor. Used to map the cursor's
         /// logical x position to its visual x position.
-        cursor_bidi_map: [1024]u16 = undefined,
+        cursor_bidi_map: [4096]u16 = undefined,
         cursor_bidi_map_len: usize = 0,
         cursor_rtl_offset: usize = 0,
 
@@ -2778,7 +2778,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // BiDi: check if this row contains RTL content and compute
             // a visual reordering map if needed.
             const has_rtl = bidi.hasRtlContent(cells_raw, cells_len);
-            var bidi_map_buf: [1024]u16 = undefined;
+            var bidi_map_buf: [4096]u16 = undefined;
             var rtl_offset: usize = 0;
             const bidi_map: ?[]u16 = if (has_rtl) bidi_map: {
                 if (cells_len > bidi_map_buf.len) break :bidi_map null;
